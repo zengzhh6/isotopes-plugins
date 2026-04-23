@@ -1,0 +1,7 @@
+{
+  "id": "search",
+  "name": "Web Search",
+  "version": "0.1.0",
+  "description": "Web search via Microsoft Grounding API",
+  "entry": "index.js"
+}

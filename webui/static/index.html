@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Isotopes — WebUI</title>
+
+  <!-- Fonts -->
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+
+  <!-- Lucide Icons -->
+  <script src="https://unpkg.com/lucide@latest/dist/umd/lucide.min.js"></script>
+
+  <!-- Styles -->
+  <link rel="stylesheet" href="/ui/webui/style.css" />
+</head>
+<body>
+  <div id="app"></div>
+
+  <!-- Preact + HTM from esm.sh -->
+  <script type="module">
+    import { h, render } from "https://esm.sh/preact@10.19.3";
+    import { useState, useEffect, useCallback, useRef } from "https://esm.sh/preact@10.19.3/hooks";
+    import htm from "https://esm.sh/htm@3.1.1";
+    import { marked } from "https://esm.sh/marked@12.0.1";
+    import DOMPurify from "https://esm.sh/dompurify@3.0.9";
+
+    const html = htm.bind(h);
+
+    // Configure marked
+    marked.setOptions({ breaks: true, gfm: true });
+
+    // Expose globally for other modules
+    window.__preact = { h, render, useState, useEffect, useCallback, useRef, html };
+    window.__marked = marked;
+    window.__DOMPurify = DOMPurify;
+
+    // Load app after preact is ready
+    const app = await import("/ui/webui/app.js");
+    app.mount(document.getElementById("app"));
+  </script>
+</body>
+</html>

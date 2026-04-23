@@ -1,0 +1,7 @@
+{
+  "id": "webui",
+  "name": "WebUI Dashboard",
+  "version": "1.0.0",
+  "description": "Cyberpunk-themed admin dashboard for Isotopes",
+  "entry": "index.js"
+}
