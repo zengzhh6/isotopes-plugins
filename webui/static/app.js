@@ -5,7 +5,7 @@ import { Sidebar } from "./components/sidebar.js";
 import { Header } from "./components/header.js";
 import { Footer } from "./components/footer.js";
 import { Dashboard } from "./components/dashboard.js";
-import { getConfig, getLogs, getCronJobs, sendChatMessage, getChatHistory, getSessions, getSessionMessages } from "./api.js";
+import { getConfig, getLogs, getCronJobs, getSessions, getSessionMessages, getStatus, getUsage, createChatSession, sendChatMessageSSE, getChatMessages, abortChat } from "./api.js";
 import { formatRelativeTime } from "./utils/format.js";
 
 // ---------------------------------------------------------------------------
@@ -62,12 +62,9 @@ function extractSenderName(text) {
   return nameMatch ? nameMatch[1] : null;
 }
 
-// Collapsed tool badge component
-// toolName: explicit tool name (overrides parseToolInfo)
-// toolCall: a toolCall object { name, arguments, ... } (overrides parseToolInfo)
-function ToolBadge({ role, content, toolName, toolCall }) {
+// Collapsed tool badge component — shows toolCall with optional merged toolResult
+function ToolBadge({ role, content, toolName, toolCall, toolResult }) {
   const [expanded, setExpanded] = useState(false);
-  // Determine name and summary from explicit fields first, fall back to parseToolInfo
   let name, summary;
   if (toolCall) {
     name = toolCall.name || "tool";
@@ -83,6 +80,11 @@ function ToolBadge({ role, content, toolName, toolCall }) {
     } else if (name === "subagent") {
       summary = argsObj?.task ?? argsObj?.prompt ?? "";
       if (summary.length > 50) summary = summary.slice(0, 47) + "…";
+    } else {
+      // Generic: show first string arg value as summary
+      const firstVal = Object.values(argsObj).find(v => typeof v === "string");
+      if (firstVal && firstVal.length <= 60) summary = firstVal;
+      else if (firstVal) summary = firstVal.slice(0, 57) + "…";
     }
   } else if (toolName) {
     name = toolName;
@@ -90,115 +92,305 @@ function ToolBadge({ role, content, toolName, toolCall }) {
   } else {
     ({ name, summary } = parseToolInfo(content));
   }
-  const success = role === "toolResult" ? isToolSuccess(content) : null;
-  const status = success === null ? "…" : success ? "✓" : "✗";
-  const statusClass = success === false ? "tool-badge-fail" : "";
+
+  // Determine success from merged toolResult
+  const hasResult = !!toolResult;
+  const success = hasResult ? isToolSuccess(toolResult.content) : (role === "toolResult" ? isToolSuccess(content) : null);
+  const isErr = toolResult?.isError === true;
+  const status = !hasResult && role !== "toolResult" ? "⏳" : (isErr || success === false) ? "✗" : "✓";
+  const statusClass = (isErr || success === false) ? "tool-badge-fail" : "";
 
   return html`
     <div class="tool-badge ${statusClass}" onClick=${() => setExpanded(!expanded)}>
       <span>🔧 ${name}${summary ? html` → <span class="tool-badge-summary">${summary}</span>` : ""} ${status}</span>
-      ${expanded && html`<pre class="tool-badge-detail">${typeof content === "string" ? content : JSON.stringify(content, null, 2)}</pre>`}
+      ${expanded && html`
+        <div class="tool-badge-detail-group">
+          ${toolCall && html`<div class="tool-badge-section"><span class="tool-badge-label">args</span><pre class="tool-badge-detail">${typeof toolCall.arguments === "string" ? toolCall.arguments : JSON.stringify(toolCall.arguments, null, 2)}</pre></div>`}
+          ${hasResult && html`<div class="tool-badge-section"><span class="tool-badge-label">${isErr ? "error" : "result"}</span><pre class="tool-badge-detail ${isErr ? "tool-badge-error" : ""}">${typeof toolResult.content === "string" ? toolResult.content : JSON.stringify(toolResult.content, null, 2)}</pre></div>`}
+          ${!toolCall && html`<pre class="tool-badge-detail">${typeof content === "string" ? content : JSON.stringify(content, null, 2)}</pre>`}
+        </div>
+      `}
     </div>
   `;
 }
 
+// ---------------------------------------------------------------------------
+// SSE helper — reads a fetch Response body as Server-Sent Events
+// ---------------------------------------------------------------------------
+async function readSSE(response, handlers) {
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+
+    // Split on double newline (SSE record separator)
+    const parts = buffer.split("\n\n");
+    buffer = parts.pop(); // last chunk may be incomplete
+
+    for (const part of parts) {
+      let event = "message";
+      let data = "";
+      for (const line of part.split("\n")) {
+        if (line.startsWith("event: ")) event = line.slice(7);
+        else if (line.startsWith("data: ")) data = line.slice(6);
+      }
+      if (data && handlers[event]) {
+        try { handlers[event](JSON.parse(data)); } catch { /* ignore parse errors */ }
+      }
+    }
+  }
+}
+
 function ChatPage() {
+  // --- State ---
+  // Discord sessions (read-only browsing)
   const [sessions, setSessions] = useState([]);
+  const [showSubagents, setShowSubagents] = useState(false);
+
+  // Currently viewed session: either a Discord session (read-only) or a chat session
   const [selectedSessionId, setSelectedSessionId] = useState(null);
+  const [selectedMode, setSelectedMode] = useState(null); // "discord" | "chat"
+
+  // Chat session state
+  const [chatSessionId, setChatSessionId] = useState(null);
+
+  // Messages (from either source)
   const [messages, setMessages] = useState([]);
+
+  // Input & streaming
   const [input, setInput] = useState("");
   const [sending, setSending] = useState(false);
-  const [agentId] = useState("default");
-  const [showSubagents, setShowSubagents] = useState(false);
+  const [streamingText, setStreamingText] = useState(""); // accumulates text_delta during SSE
+
+  // Scroll
   const [userScrolledUp, setUserScrolledUp] = useState(false);
   const messagesRef = useRef(null);
   const prevMsgCountRef = useRef(0);
 
-  // Load session list
+  // --- Load Discord session list (one-shot + manual refresh) ---
+  const [sessRefreshKey, setSessRefreshKey] = useState(0);
   useEffect(() => {
     let mounted = true;
-    const refresh = () =>
-      getSessions()
-        .then(data => mounted && setSessions(Array.isArray(data) ? data : []))
-        .catch(() => {});
-    refresh();
-    const iv = setInterval(refresh, 10000);
-    return () => { mounted = false; clearInterval(iv); };
-  }, []);
+    getSessions()
+      .then(data => mounted && setSessions(Array.isArray(data) ? data : []))
+      .catch(() => {});
+    return () => { mounted = false; };
+  }, [sessRefreshKey]);
+  const refreshSessions = useCallback(() => setSessRefreshKey(k => k + 1), []);
 
-  // Sort sessions: newest first, subagents at bottom
-  const isSubagent = s => (s.channelName || "").toLowerCase().includes("subagent");
+  // Sort sessions: newest first by lastActivityAt
+  const isSubagent = s => (s.agentId || "").includes("subagent") || (s.channelName || "").toLowerCase().includes("subagent");
   const sortedSessions = [...sessions].sort((a, b) => {
     const aSub = isSubagent(a), bSub = isSubagent(b);
     if (aSub !== bSub) return aSub ? 1 : -1;
-    return (b.lastActivityAt || 0) - (a.lastActivityAt || 0);
+    // Sort by lastActivityAt descending (ISO strings compare correctly)
+    return (b.lastActivityAt || "").localeCompare(a.lastActivityAt || "");
   });
   const mainSessions = sortedSessions.filter(s => !isSubagent(s));
   const subagentSessions = sortedSessions.filter(s => isSubagent(s));
 
-  // Load messages when a session is selected
+  // --- Select a Discord session (read-only) → load messages ONCE ---
+  const selectDiscordSession = useCallback((id) => {
+    setSelectedSessionId(id);
+    setSelectedMode("discord");
+    setChatSessionId(null);
+    setMessages([]);
+    setStreamingText("");
+  }, []);
+
   useEffect(() => {
-    if (!selectedSessionId) return;
+    if (selectedMode !== "discord" || !selectedSessionId) return;
     let mounted = true;
+    const parseMessages = (data) => {
+      const msgs = data?.messages ?? data ?? [];
+      return Array.isArray(msgs) ? msgs.map(m => ({
+        role: m.role,
+        content: m.content ?? "",
+        toolName: m.toolName,
+        toolCallId: m.toolCallId,
+        toolCalls: m.toolCalls,
+        isError: m.isError,
+        timestamp: m.timestamp,
+      })) : [];
+    };
+    // Load once — Discord sessions are historical, no need to poll
     getSessionMessages(selectedSessionId)
-      .then(data => {
-        if (!mounted) return;
-        const msgs = data?.messages ?? data ?? [];
-        setMessages(Array.isArray(msgs) ? msgs.map(m => ({
-          role: m.role,
-          content: m.content ?? "",
-          type: m.type,
-          toolName: m.toolName,
-          toolCallId: m.toolCallId,
-          toolCalls: m.toolCalls,
-        })) : []);
-      })
-      .catch(() => mounted && setMessages([]));
+      .then(data => mounted && setMessages(parseMessages(data)))
+      .catch(() => {});
     return () => { mounted = false; };
-  }, [selectedSessionId]);
+  }, [selectedMode, selectedSessionId]);
 
-  // Filter messages for display
-  // Assistant messages can have both text content AND toolCalls — show both.
-  const displayMessages = messages.flatMap(m => {
-    if (m.role === "toolResult" || m.type === "toolResult") {
-      return [{ ...m, _display: "tool-badge" }];
+  // --- Start new interactive chat ---
+  const startNewChat = useCallback(async () => {
+    try {
+      const { sessionId, agentId } = await createChatSession();
+      setChatSessionId(sessionId);
+      setSelectedSessionId(sessionId);
+      setSelectedMode("chat");
+      setMessages([]);
+      setStreamingText("");
+    } catch (e) {
+      setMessages([{ role: "assistant", content: `Failed to create chat session: ${e.message}` }]);
     }
-    if (m.role === "assistant") {
-      const hasText = typeof m.content === "string" && m.content.trim().length > 0;
-      const hasToolCalls = Array.isArray(m.toolCalls) && m.toolCalls.length > 0;
-      const isToolCallType = m.type === "toolCall";
+  }, []);
 
-      if (hasText && (hasToolCalls || isToolCallType)) {
-        // Both text and tool calls — show bubble then badges
-        const items = [{ ...m, _display: "bubble", toolCalls: undefined }];
+  // --- Send message via SSE ---
+  const send = useCallback(async () => {
+    const text = input.trim();
+    if (!text || sending) return;
+
+    // Ensure we have a chat session
+    let sid = chatSessionId;
+    if (!sid) {
+      try {
+        const { sessionId } = await createChatSession();
+        sid = sessionId;
+        setChatSessionId(sessionId);
+        setSelectedSessionId(sessionId);
+        setSelectedMode("chat");
+      } catch (e) {
+        setMessages(prev => [...prev, { role: "assistant", content: `Failed to create session: ${e.message}` }]);
+        return;
+      }
+    }
+
+    setInput("");
+    setMessages(prev => [...prev, { role: "user", content: text }]);
+    setSending(true);
+    setStreamingText("");
+
+    try {
+      const response = await sendChatMessageSSE(sid, text);
+
+      let fullText = "";
+      const toolEvents = []; // collect tool_call + tool_result pairs
+
+      await readSSE(response, {
+        text_delta: ({ text: delta }) => {
+          fullText += delta;
+          setStreamingText(fullText);
+        },
+        tool_call: ({ toolName, args }) => {
+          toolEvents.push({ type: "call", toolName, args });
+          // Add a pending tool badge immediately
+          setMessages(prev => [...prev, {
+            role: "assistant",
+            _display: "tool-badge",
+            _toolCall: { name: toolName, arguments: args },
+            _toolResult: null,
+          }]);
+        },
+        tool_result: ({ toolName, result, isError }) => {
+          // Update the last matching tool badge with its result
+          setMessages(prev => {
+            const updated = [...prev];
+            // Find the last tool badge for this tool that has no result
+            for (let i = updated.length - 1; i >= 0; i--) {
+              const m = updated[i];
+              if (m._display === "tool-badge" && m._toolCall?.name === toolName && !m._toolResult) {
+                updated[i] = { ...m, _toolResult: { content: result, isError } };
+                break;
+              }
+            }
+            return updated;
+          });
+        },
+        error: ({ message }) => {
+          setMessages(prev => [...prev, { role: "assistant", content: `Error: ${message}` }]);
+        },
+        agent_end: () => {
+          // Finalize: add the accumulated text as a proper assistant message
+          if (fullText.trim()) {
+            setMessages(prev => [...prev, { role: "assistant", content: fullText }]);
+          }
+          setStreamingText("");
+        },
+      });
+    } catch (e) {
+      setMessages(prev => [...prev, { role: "assistant", content: `Error: ${e.message}` }]);
+      setStreamingText("");
+    } finally {
+      setSending(false);
+    }
+  }, [input, sending, chatSessionId]);
+
+  const onKeyDown = useCallback((e) => {
+    if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); }
+  }, [send]);
+
+  const handleAbort = useCallback(() => {
+    if (chatSessionId) abortChat(chatSessionId).catch(() => {});
+  }, [chatSessionId]);
+
+  // --- Display message pipeline ---
+  // For Discord sessions: full pipeline with toolCall/toolResult merging
+  // For chat sessions: messages are already structured by SSE handlers
+  const displayMessages = (() => {
+    // If messages already have _display set (from SSE), use them directly
+    // Otherwise run the merge pipeline (Discord session messages)
+    const needsPipeline = messages.length > 0 && !messages[0]._display;
+
+    if (!needsPipeline) {
+      // Chat mode or empty — items already structured, just filter empties
+      return messages.filter(m => {
+        if (m._display) return true;
+        if (m.role === "user" && !(typeof m.content === "string" && m.content.trim())) return false;
+        return true;
+      }).map(m => m._display ? m : { ...m, _display: "bubble" });
+    }
+
+    // Discord session: merge toolResults into toolCalls
+    const resultMap = new Map();
+    for (const m of messages) {
+      if ((m.role === "toolResult") && m.toolCallId) {
+        resultMap.set(m.toolCallId, m);
+      }
+    }
+
+    const items = [];
+    for (const m of messages) {
+      if (m.role === "user") {
+        const text = typeof m.content === "string" ? m.content.trim() : "";
+        if (!text) continue;
+        items.push({ ...m, _display: "bubble" });
+        continue;
+      }
+
+      if (m.role === "toolResult") continue; // merged into badges
+
+      if (m.role === "assistant") {
+        const hasText = typeof m.content === "string" && m.content.trim().length > 0;
+        const hasToolCalls = Array.isArray(m.toolCalls) && m.toolCalls.length > 0;
+
+        if (hasText) items.push({ ...m, _display: "bubble", toolCalls: undefined });
         if (hasToolCalls) {
           for (const tc of m.toolCalls) {
-            items.push({ ...m, _display: "tool-badge", _toolCall: tc, content: m.content });
+            const result = tc.id ? resultMap.get(tc.id) : undefined;
+            items.push({ ...m, _display: "tool-badge", _toolCall: tc, _toolResult: result ?? null });
           }
         }
-        return items;
+        if (!hasText && !hasToolCalls) items.push({ ...m, _display: "bubble" });
+        continue;
       }
-      if (!hasText && (hasToolCalls || isToolCallType)) {
-        // Only tool calls, no text
-        if (hasToolCalls) {
-          return m.toolCalls.map(tc => ({ ...m, _display: "tool-badge", _toolCall: tc }));
-        }
-        return [{ ...m, _display: "tool-badge" }];
-      }
-      return [{ ...m, _display: "bubble" }];
+
+      items.push({ ...m, _display: "tool-badge" });
     }
-    if (m.role === "user") return [{ ...m, _display: "bubble" }];
-    return [{ ...m, _display: "tool-badge" }];
-  });
+    return items;
+  })();
 
   // Auto-scroll only on new messages
   useEffect(() => {
     const el = messagesRef.current;
     if (!el) return;
-    if (displayMessages.length > prevMsgCountRef.current && !userScrolledUp) {
+    const count = displayMessages.length + (streamingText ? 1 : 0);
+    if (count > prevMsgCountRef.current && !userScrolledUp) {
       el.scrollTop = el.scrollHeight;
     }
-    prevMsgCountRef.current = displayMessages.length;
+    prevMsgCountRef.current = count;
   });
 
   const onScroll = useCallback((e) => {
@@ -213,30 +405,7 @@ function ChatPage() {
     setUserScrolledUp(false);
   }, []);
 
-  const send = useCallback(async () => {
-    const text = input.trim();
-    if (!text || sending) return;
-    setInput("");
-    setMessages(prev => [...prev, { role: "user", content: text }]);
-    setSending(true);
-    try {
-      const res = await sendChatMessage(agentId, text);
-      setMessages(prev => [...prev, { role: "assistant", content: res.reply ?? res.content ?? "…" }]);
-    } catch (e) {
-      setMessages(prev => [...prev, { role: "assistant", content: `Error: ${e.message}` }]);
-    } finally {
-      setSending(false);
-    }
-  }, [input, sending, agentId]);
-
-  const onKeyDown = useCallback((e) => {
-    if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); }
-  }, [send]);
-
-  const startNewChat = useCallback(() => {
-    setSelectedSessionId(null);
-    setMessages([]);
-  }, []);
+  const isInteractive = selectedMode === "chat" || !selectedSessionId;
 
   return html`
     <div class="tab-page chat-layout" style="display:flex;gap:0;height:100%">
@@ -244,29 +413,38 @@ function ChatPage() {
       <div class="chat-session-sidebar">
         <div class="chat-session-header">
           <span style="font-weight:600;font-size:13px;color:var(--fg-muted, #aaa)">Sessions</span>
-          <button class="chat-send-btn" style="padding:4px 10px;font-size:12px" onClick=${startNewChat}>+ New</button>
+          <div style="display:flex;gap:4px">
+            <button class="refresh-btn" onClick=${refreshSessions} title="Refresh sessions" style="padding:4px 6px">
+              <i data-lucide="refresh-cw" style="width:12px;height:12px"></i>
+            </button>
+            <button class="chat-send-btn" style="padding:4px 10px;font-size:12px" onClick=${startNewChat}>+ New</button>
+          </div>
         </div>
         <div style="flex:1;overflow-y:auto">
           ${sessions.length === 0 && html`
             <div style="padding:16px;color:var(--fg-muted, #888);font-size:12px;text-align:center">No sessions</div>
           `}
-          ${mainSessions.map(s => html`
+          ${mainSessions.map(s => {
+            // Display: channelName as title, agentId as subtitle
+            const title = s.channelName || s.guildName || s.id.slice(0, 8);
+            const subtitle = s.agentId || "agent";
+            return html`
             <div
               key=${s.id}
               class=${selectedSessionId === s.id ? "chat-session-item selected" : "chat-session-item"}
-              onClick=${() => setSelectedSessionId(s.id)}
+              onClick=${() => selectDiscordSession(s.id)}
             >
-              <div style="font-size:13px;font-weight:500;color:var(--cyan, #0ff);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">
-                ${s.agentId || "agent"}
+              <div style="font-size:13px;font-weight:500;color:var(--text-primary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">
+                ${title}
               </div>
-              <div style="font-size:11px;color:var(--fg-muted, #888);margin-top:2px">
-                ${s.channelName || s.key || s.id.slice(0, 12)}
+              <div style="font-size:11px;color:var(--cyan, #0ff);margin-top:2px">
+                ${subtitle}
               </div>
               <div style="font-size:10px;color:var(--fg-muted, #666);margin-top:2px">
                 ${s.lastActivityAt ? formatRelativeTime(s.lastActivityAt) : "—"}
               </div>
             </div>
-          `)}
+          `; })}
           ${subagentSessions.length > 0 && html`
             <div class="chat-session-toggle" onClick=${() => setShowSubagents(!showSubagents)}>
               ${showSubagents ? "▾" : "▸"} Subagents (${subagentSessions.length})
@@ -275,7 +453,7 @@ function ChatPage() {
               <div
                 key=${s.id}
                 class=${selectedSessionId === s.id ? "chat-session-item selected subagent" : "chat-session-item subagent"}
-                onClick=${() => setSelectedSessionId(s.id)}
+                onClick=${() => selectDiscordSession(s.id)}
               >
                 <div style="font-size:12px;font-weight:500;color:var(--fg-muted, #999);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">
                   ${s.agentId || "agent"} <span class="badge" style="font-size:9px;padding:1px 4px;opacity:0.6">sub</span>
@@ -292,22 +470,29 @@ function ChatPage() {
       <!-- Chat area -->
       <div style="flex:1;display:flex;flex-direction:column;min-width:0;position:relative">
         <h2 class="page-title" style="padding:12px 16px;margin:0;border-bottom:1px solid var(--border, #333)">
-          Chat${selectedSessionId ? html` — <span style="font-size:14px;color:var(--cyan,#0ff)">${sessions.find(s => s.id === selectedSessionId)?.agentId ?? selectedSessionId.slice(0, 12)}</span>` : ""}
+          Chat${selectedSessionId ? html` — <span style="font-size:14px;color:var(--cyan,#0ff)">${
+            selectedMode === "discord"
+              ? (() => { const s = sessions.find(s => s.id === selectedSessionId); return s ? `${s.channelName || s.id.slice(0,8)} (${s.agentId || "agent"})` : selectedSessionId.slice(0,12); })()
+              : "Interactive"
+          }</span>${selectedMode === "discord" ? html` <span class="badge" style="font-size:10px;opacity:0.6">read-only</span>` : ""}` : ""}
         </h2>
-        <div class="chat-messages" style="flex:1;overflow-y:auto;padding:16px;position:relative" ref=${el => { if (el) messagesRef.current = el; }} onScroll=${onScroll}>
-          ${displayMessages.length === 0 && html`
+        <div class="chat-messages" style="flex:1;overflow-y:auto;padding:16px;position:relative;display:flex;flex-direction:column;gap:12px" ref=${el => { if (el) messagesRef.current = el; }} onScroll=${onScroll}>
+          ${displayMessages.length === 0 && !streamingText && html`
             <div class="empty-state">
               <i data-lucide="message-square" style="width:40px;height:40px"></i>
-              <div>${selectedSessionId ? "No messages in this session" : "Select a session or send a message to start chatting"}</div>
+              <div>${selectedSessionId ? "No messages in this session" : "Select a session or start a new chat"}</div>
             </div>
           `}
           ${displayMessages.map((m, i) =>
             m._display === "tool-badge"
-              ? html`<${ToolBadge} key=${i} role=${m.role} content=${m.content} toolName=${m.toolName} toolCall=${m._toolCall} />`
+              ? html`<${ToolBadge} key=${i} role=${m.role} content=${m.content} toolName=${m.toolName} toolCall=${m._toolCall} toolResult=${m._toolResult} />`
               : m.role === "assistant"
-                ? html`<div key=${i} class="chat-bubble assistant markdown-body" dangerouslySetInnerHTML=${{ __html: window.__DOMPurify ? window.__DOMPurify.sanitize(window.__marked(m.content || "")) : window.__marked(m.content || "") }} />`
-                : html`<div key=${i} class=${"chat-bubble " + m.role}>${m.role === "user" ? stripInboundMeta(m.content) : m.content}</div>`
+                ? html`<div key=${i} class="chat-bubble assistant markdown-body" dangerouslySetInnerHTML=${{ __html: window.__DOMPurify ? window.__DOMPurify.sanitize(window.__marked(m.content || "")) : "" }} />`
+                : html`<div key=${i} class=${"chat-bubble " + m.role}>${m.role === "user" ? html`${extractSenderName(m.content) ? html`<div class="chat-sender">${extractSenderName(m.content)}</div>` : ""}${stripInboundMeta(m.content)}` : m.content}</div>`
           )}
+          ${streamingText && html`
+            <div class="chat-bubble assistant markdown-body streaming" dangerouslySetInnerHTML=${{ __html: window.__DOMPurify ? window.__DOMPurify.sanitize(window.__marked(streamingText)) : "" }} />
+          `}
         </div>
         ${userScrolledUp && html`
           <button class="scroll-to-bottom-btn" onClick=${scrollToBottom}>↓ New messages</button>
@@ -315,15 +500,16 @@ function ChatPage() {
         <div class="chat-input-row">
           <input
             class="chat-input"
-            placeholder="Type a message…"
+            placeholder=${selectedMode === "discord" ? "Read-only session — start a new chat to send messages" : "Type a message…"}
             value=${input}
             onInput=${e => setInput(e.target.value)}
             onKeyDown=${onKeyDown}
-            disabled=${sending}
+            disabled=${sending || selectedMode === "discord"}
           />
-          <button class="chat-send-btn" onClick=${send} disabled=${sending}>
-            ${sending ? "…" : "Send"}
-          </button>
+          ${sending
+            ? html`<button class="chat-send-btn chat-abort-btn" onClick=${handleAbort}>Stop</button>`
+            : html`<button class="chat-send-btn" onClick=${send} disabled=${selectedMode === "discord"}>Send</button>`
+          }
         </div>
       </div>
     </div>
@@ -358,6 +544,9 @@ function ConfigPage() {
 function LogsPage() {
   const [logs, setLogs] = useState("");
   const [error, setError] = useState(null);
+  const [userScrolledUp, setUserScrolledUp] = useState(false);
+  const [live, setLive] = useState(true);
+  const logsRef = useRef(null);
 
   useEffect(() => {
     let mounted = true;
@@ -365,7 +554,6 @@ function LogsPage() {
       getLogs(300)
         .then(data => {
           if (!mounted) return;
-          // API may return { lines: [...] } or { content: "..." }
           if (Array.isArray(data?.lines)) setLogs(data.lines.join("\n"));
           else if (typeof data?.content === "string") setLogs(data.content);
           else if (typeof data === "string") setLogs(data);
@@ -374,15 +562,35 @@ function LogsPage() {
         })
         .catch(e => mounted && setError(e.message));
     refresh();
-    const iv = setInterval(refresh, 2000);
+    if (!live) return () => { mounted = false; };
+    const iv = setInterval(refresh, 5000);
     return () => { mounted = false; clearInterval(iv); };
+  }, [live]);
+
+  useEffect(() => {
+    const el = logsRef.current;
+    if (el && !userScrolledUp) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [logs, userScrolledUp]);
+
+  const onScroll = useCallback((e) => {
+    const el = e.target;
+    const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
+    setUserScrolledUp(!atBottom);
   }, []);
 
   return html`
     <div class="tab-page">
-      <h2 class="page-title">Logs</h2>
+      <div style="display:flex;align-items:center;gap:12px;margin-bottom:20px">
+        <h2 class="page-title" style="margin:0">Logs</h2>
+        <button class="refresh-btn ${live ? "active" : ""}" onClick=${() => setLive(!live)} title=${live ? "Pause live" : "Resume live"}>
+          <i data-lucide=${live ? "pause" : "play"} style="width:14px;height:14px"></i>
+          ${live ? "Live" : "Paused"}
+        </button>
+      </div>
       ${error && html`<div class="badge red" style="margin-bottom:8px">${error}</div>`}
-      <div class="log-viewer" ref=${el => el && (el.scrollTop = el.scrollHeight)}>${logs || "No logs available."}</div>
+      <div class="log-viewer" ref=${el => { if (el) logsRef.current = el; }} onScroll=${onScroll}>${logs || "No logs available."}</div>
     </div>
   `;
 }
@@ -393,25 +601,28 @@ function LogsPage() {
 function CronPage() {
   const [jobs, setJobs] = useState([]);
   const [error, setError] = useState(null);
+  const [refreshKey, setRefreshKey] = useState(0);
 
   useEffect(() => {
     let mounted = true;
-    const refresh = () =>
-      getCronJobs()
-        .then(data => {
-          if (!mounted) return;
-          setJobs(Array.isArray(data) ? data : data?.jobs ?? []);
-          setError(null);
-        })
-        .catch(e => mounted && setError(e.message));
-    refresh();
-    const iv = setInterval(refresh, 10000);
-    return () => { mounted = false; clearInterval(iv); };
-  }, []);
+    getCronJobs()
+      .then(data => {
+        if (!mounted) return;
+        setJobs(Array.isArray(data) ? data : data?.jobs ?? []);
+        setError(null);
+      })
+      .catch(e => mounted && setError(e.message));
+    return () => { mounted = false; };
+  }, [refreshKey]);
 
   return html`
     <div class="tab-page">
-      <h2 class="page-title">Cron Jobs</h2>
+      <div style="display:flex;align-items:center;gap:12px;margin-bottom:20px">
+        <h2 class="page-title" style="margin:0">Cron Jobs</h2>
+        <button class="refresh-btn" onClick=${() => setRefreshKey(k => k + 1)} title="Refresh">
+          <i data-lucide="refresh-cw" style="width:14px;height:14px"></i>
+        </button>
+      </div>
       ${error && html`<div class="badge red" style="margin-bottom:8px">${error}</div>`}
       ${jobs.length === 0 ? html`
         <div class="empty-state">
@@ -445,20 +656,38 @@ function CronPage() {
 }
 
 // ---------------------------------------------------------------------------
-// App Root
+// App Root — one-shot data loading with manual refresh
 // ---------------------------------------------------------------------------
+
+function useOneShotData() {
+  const [status, setStatus] = useState(null);
+  const [usage, setUsage] = useState(null);
+  const [refreshKey, setRefreshKey] = useState(0);
+
+  useEffect(() => {
+    let mounted = true;
+    getStatus().then(s => mounted && setStatus(s)).catch(() => {});
+    getUsage().then(u => mounted && setUsage(u)).catch(() => {});
+    return () => { mounted = false; };
+  }, [refreshKey]);
+
+  const refresh = useCallback(() => setRefreshKey(k => k + 1), []);
+  return { status, usage, refresh };
+}
+
 function App() {
   const [tab, setTab] = useState("dashboard");
+  const { status, usage, refresh: refreshGlobal } = useOneShotData();
 
-  // Re-initialize Lucide icons after render
+  // Re-initialize Lucide icons only when tab changes
   useEffect(() => {
     if (window.lucide) {
       setTimeout(() => lucide.createIcons(), 50);
     }
-  });
+  }, [tab]);
 
   const pages = {
-    dashboard: html`<${Dashboard} />`,
+    dashboard: html`<${Dashboard} status=${status} usage=${usage} onRefresh=${refreshGlobal} />`,
     chat:      html`<${ChatPage} />`,
     config:    html`<${ConfigPage} />`,
     logs:      html`<${LogsPage} />`,
@@ -468,18 +697,18 @@ function App() {
   return html`
     <${Sidebar} activeTab=${tab} onTabChange=${setTab} />
     <div class="layout">
-      <${Header} />
+      <${Header} status=${status} />
       <div class="main-content">
         ${pages[tab] ?? pages.dashboard}
       </div>
-      <${Footer} />
+      <${Footer} status=${status} usage=${usage} />
     </div>
   `;
 }
 
 export function mount(root) {
   render(html`<${App} />`, root);
-  // Init Lucide icons
+  // Init Lucide icons once
   if (window.lucide) {
     setTimeout(() => lucide.createIcons(), 100);
   }

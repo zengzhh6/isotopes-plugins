@@ -1,20 +1,8 @@
 // plugins/webui/static/components/header.js — Top bar with branding + status pill
-const { h, html, useState, useEffect } = window.__preact;
-import { getStatus } from "../api.js";
+const { h, html } = window.__preact;
 
-export function Header() {
-  const [online, setOnline] = useState(false);
-
-  useEffect(() => {
-    let mounted = true;
-    const check = () =>
-      getStatus()
-        .then(() => mounted && setOnline(true))
-        .catch(() => mounted && setOnline(false));
-    check();
-    const iv = setInterval(check, 5000);
-    return () => { mounted = false; clearInterval(iv); };
-  }, []);
+export function Header({ status }) {
+  const online = !!status;
 
   return html`
     <header class="header">

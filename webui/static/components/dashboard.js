@@ -1,40 +1,41 @@
 // plugins/webui/static/components/dashboard.js — 4 cards: Status, Usage, Sessions, Agents
-const { h, html, useState, useEffect } = window.__preact;
-import { getStatus, getSessions, getUsage } from "../api.js";
+const { h, html, useState, useEffect, useCallback } = window.__preact;
+import { getSessions } from "../api.js";
 import { formatUptime, formatNumber } from "../utils/format.js";
 
-export function Dashboard() {
-  const [status, setStatus] = useState(null);
+export function Dashboard({ status, usage, onRefresh }) {
   const [sessions, setSessions] = useState([]);
-  const [usage, setUsage] = useState(null);
   const [error, setError] = useState(null);
+  const [refreshKey, setRefreshKey] = useState(0);
 
   useEffect(() => {
     let mounted = true;
-    const refresh = () => {
-      Promise.all([
-        getStatus().catch(() => null),
-        getSessions().catch(() => []),
-        getUsage().catch(() => null),
-      ]).then(([s, sess, u]) => {
+    getSessions()
+      .then(sess => {
         if (!mounted) return;
-        if (s) setStatus(s);
         setSessions(Array.isArray(sess) ? sess : []);
-        if (u) setUsage(u);
         setError(null);
-      }).catch(e => mounted && setError(e.message));
-    };
-    refresh();
-    const iv = setInterval(refresh, 5000);
-    return () => { mounted = false; clearInterval(iv); };
-  }, []);
+      })
+      .catch(e => mounted && setError(e.message));
+    return () => { mounted = false; };
+  }, [refreshKey]);
+
+  const refresh = useCallback(() => {
+    setRefreshKey(k => k + 1);
+    if (onRefresh) onRefresh();
+  }, [onRefresh]);
 
   const activeSessions = sessions.filter(s => s.status === "active").length;
   const uniqueAgents = [...new Set(sessions.map(s => s.agentId))];
 
   return html`
     <div class="tab-page">
-      <h2 class="page-title">Dashboard</h2>
+      <div style="display:flex;align-items:center;gap:12px;margin-bottom:20px">
+        <h2 class="page-title" style="margin:0">Dashboard</h2>
+        <button class="refresh-btn" onClick=${refresh} title="Refresh">
+          <i data-lucide="refresh-cw" style="width:14px;height:14px"></i>
+        </button>
+      </div>
       ${error && html`<div class="badge red" style="margin-bottom:12px">${error}</div>`}
       <div class="card-grid">
         <!-- Status Card -->

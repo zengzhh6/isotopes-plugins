@@ -1,23 +1,8 @@
 // plugins/webui/static/components/footer.js — Bottom bar with version, uptime, token stats
-const { h, html, useState, useEffect } = window.__preact;
-import { getStatus, getUsage } from "../api.js";
+const { h, html } = window.__preact;
 import { formatUptime, formatNumber } from "../utils/format.js";
 
-export function Footer() {
-  const [status, setStatus] = useState(null);
-  const [usage, setUsage] = useState(null);
-
-  useEffect(() => {
-    let mounted = true;
-    const refresh = () => {
-      getStatus().then(s => mounted && setStatus(s)).catch(() => {});
-      getUsage().then(u => mounted && setUsage(u)).catch(() => {});
-    };
-    refresh();
-    const iv = setInterval(refresh, 5000);
-    return () => { mounted = false; clearInterval(iv); };
-  }, []);
-
+export function Footer({ status, usage }) {
   return html`
     <footer class="footer">
       <span class="footer-item">
