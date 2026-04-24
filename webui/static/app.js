@@ -157,6 +157,7 @@ function ChatPage() {
 
   // Chat session state
   const [chatSessionId, setChatSessionId] = useState(null);
+  const [chatSessionIds] = useState(() => new Set()); // track WebUI-created sessions
 
   // Messages (from either source)
   const [messages, setMessages] = useState([]);
@@ -170,6 +171,7 @@ function ChatPage() {
   const [userScrolledUp, setUserScrolledUp] = useState(false);
   const messagesRef = useRef(null);
   const prevMsgCountRef = useRef(0);
+  const lastSeenCountRef = useRef(0);
 
   // --- Load Discord session list (one-shot + manual refresh) ---
   const [sessRefreshKey, setSessRefreshKey] = useState(0);
@@ -182,6 +184,12 @@ function ChatPage() {
   }, [sessRefreshKey]);
   const refreshSessions = useCallback(() => setSessRefreshKey(k => k + 1), []);
 
+  // Auto-refresh session list every 10s
+  useEffect(() => {
+    const iv = setInterval(refreshSessions, 10000);
+    return () => clearInterval(iv);
+  }, [refreshSessions]);
+
   // Sort sessions: newest first by lastActivityAt
   const isSubagent = s => (s.agentId || "").includes("subagent") || (s.channelName || "").toLowerCase().includes("subagent");
   const sortedSessions = [...sessions].sort((a, b) => {
@@ -193,41 +201,60 @@ function ChatPage() {
   const mainSessions = sortedSessions.filter(s => !isSubagent(s));
   const subagentSessions = sortedSessions.filter(s => isSubagent(s));
 
-  // --- Select a Discord session (read-only) → load messages ONCE ---
-  const selectDiscordSession = useCallback((id) => {
+  // --- Select a session from the sidebar ---
+  const selectSession = useCallback((id) => {
     setSelectedSessionId(id);
-    setSelectedMode("discord");
-    setChatSessionId(null);
+    if (chatSessionIds.has(id)) {
+      setSelectedMode("chat");
+      setChatSessionId(id);
+    } else {
+      setSelectedMode("discord");
+      setChatSessionId(null);
+    }
     setMessages([]);
     setStreamingText("");
-  }, []);
+  }, [chatSessionIds]);
 
+  // --- Load messages when selecting a session ---
+  // Chat sessions that are actively streaming: skip (SSE handlers manage messages)
+  // Chat sessions reopened from sidebar: load once via chat API
+  // Discord sessions: poll every 4s
   useEffect(() => {
-    if (selectedMode !== "discord" || !selectedSessionId) return;
+    if (!selectedSessionId) return;
+    // Don't fetch while SSE is actively streaming
+    if (selectedMode === "chat" && sending) return;
     let mounted = true;
     const parseMessages = (data) => {
       const msgs = data?.messages ?? data ?? [];
-      return Array.isArray(msgs) ? msgs.map(m => ({
-        role: m.role,
-        content: m.content ?? "",
-        toolName: m.toolName,
-        toolCallId: m.toolCallId,
-        toolCalls: m.toolCalls,
-        isError: m.isError,
-        timestamp: m.timestamp,
-      })) : [];
+      return Array.isArray(msgs) ? msgs
+        .filter(m => m.role === "user" || m.role === "assistant" || m.role === "toolResult")
+        .map(m => ({
+          role: m.role,
+          content: m.content ?? "",
+          toolName: m.toolName,
+          toolCallId: m.toolCallId,
+          toolCalls: m.toolCalls,
+          isError: m.isError,
+          timestamp: m.timestamp,
+        })) : [];
     };
-    // Load once — Discord sessions are historical, no need to poll
-    getSessionMessages(selectedSessionId)
-      .then(data => mounted && setMessages(parseMessages(data)))
-      .catch(() => {});
-    return () => { mounted = false; };
-  }, [selectedMode, selectedSessionId]);
+    const fetchMessages = selectedMode === "chat" ? getChatMessages : getSessionMessages;
+    const load = () =>
+      fetchMessages(selectedSessionId)
+        .then(data => mounted && setMessages(parseMessages(data)))
+        .catch(() => {});
+    load();
+    // Discord sessions: poll every 4s (no SSE subscription available)
+    // Chat sessions: load once (SSE handles real-time during active send)
+    const iv = selectedMode !== "chat" ? setInterval(load, 4000) : null;
+    return () => { mounted = false; if (iv) clearInterval(iv); };
+  }, [selectedMode, selectedSessionId, sending]);
 
   // --- Start new interactive chat ---
   const startNewChat = useCallback(async () => {
     try {
       const { sessionId, agentId } = await createChatSession();
+      chatSessionIds.add(sessionId);
       setChatSessionId(sessionId);
       setSelectedSessionId(sessionId);
       setSelectedMode("chat");
@@ -249,6 +276,7 @@ function ChatPage() {
       try {
         const { sessionId } = await createChatSession();
         sid = sessionId;
+        chatSessionIds.add(sessionId);
         setChatSessionId(sessionId);
         setSelectedSessionId(sessionId);
         setSelectedMode("chat");
@@ -327,32 +355,23 @@ function ChatPage() {
   }, [chatSessionId]);
 
   // --- Display message pipeline ---
-  // For Discord sessions: full pipeline with toolCall/toolResult merging
-  // For chat sessions: messages are already structured by SSE handlers
+  // Single pipeline for both Discord and Chat sessions.
+  // JSONL (via mapMessage) is the source of truth.
+  // During SSE streaming, items with _display already set pass through as-is.
   const displayMessages = (() => {
-    // If messages already have _display set (from SSE), use them directly
-    // Otherwise run the merge pipeline (Discord session messages)
-    const needsPipeline = messages.length > 0 && !messages[0]._display;
-
-    if (!needsPipeline) {
-      // Chat mode or empty — items already structured, just filter empties
-      return messages.filter(m => {
-        if (m._display) return true;
-        if (m.role === "user" && !(typeof m.content === "string" && m.content.trim())) return false;
-        return true;
-      }).map(m => m._display ? m : { ...m, _display: "bubble" });
-    }
-
-    // Discord session: merge toolResults into toolCalls
+    // Build toolResult map for merging into tool badges
     const resultMap = new Map();
     for (const m of messages) {
-      if ((m.role === "toolResult") && m.toolCallId) {
+      if (m.role === "toolResult" && m.toolCallId) {
         resultMap.set(m.toolCallId, m);
       }
     }
 
     const items = [];
     for (const m of messages) {
+      // SSE real-time: already-processed items pass through
+      if (m._display) { items.push(m); continue; }
+
       if (m.role === "user") {
         const text = typeof m.content === "string" ? m.content.trim() : "";
         if (!text) continue;
@@ -373,11 +392,11 @@ function ChatPage() {
             items.push({ ...m, _display: "tool-badge", _toolCall: tc, _toolResult: result ?? null });
           }
         }
-        if (!hasText && !hasToolCalls) items.push({ ...m, _display: "bubble" });
+        // Skip empty assistant messages (no text, no tool calls) — no empty bubbles
         continue;
       }
 
-      items.push({ ...m, _display: "tool-badge" });
+      // Skip unknown roles (system, context, etc.)
     }
     return items;
   })();
@@ -397,13 +416,15 @@ function ChatPage() {
     const el = e.target;
     const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
     setUserScrolledUp(!atBottom);
-  }, []);
+    if (atBottom) lastSeenCountRef.current = displayMessages.length;
+  }, [displayMessages.length]);
 
   const scrollToBottom = useCallback(() => {
     const el = messagesRef.current;
     if (el) el.scrollTop = el.scrollHeight;
     setUserScrolledUp(false);
-  }, []);
+    lastSeenCountRef.current = displayMessages.length;
+  }, [displayMessages.length]);
 
   const isInteractive = selectedMode === "chat" || !selectedSessionId;
 
@@ -432,7 +453,7 @@ function ChatPage() {
             <div
               key=${s.id}
               class=${selectedSessionId === s.id ? "chat-session-item selected" : "chat-session-item"}
-              onClick=${() => selectDiscordSession(s.id)}
+              onClick=${() => selectSession(s.id)}
             >
               <div style="font-size:13px;font-weight:500;color:var(--text-primary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">
                 ${title}
@@ -453,7 +474,7 @@ function ChatPage() {
               <div
                 key=${s.id}
                 class=${selectedSessionId === s.id ? "chat-session-item selected subagent" : "chat-session-item subagent"}
-                onClick=${() => selectDiscordSession(s.id)}
+                onClick=${() => selectSession(s.id)}
               >
                 <div style="font-size:12px;font-weight:500;color:var(--fg-muted, #999);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">
                   ${s.agentId || "agent"} <span class="badge" style="font-size:9px;padding:1px 4px;opacity:0.6">sub</span>
@@ -495,7 +516,7 @@ function ChatPage() {
           `}
         </div>
         ${userScrolledUp && html`
-          <button class="scroll-to-bottom-btn" onClick=${scrollToBottom}>↓ New messages</button>
+          <button class="scroll-to-bottom-btn" onClick=${scrollToBottom}>↓ ${displayMessages.length > lastSeenCountRef.current ? "New messages" : "Scroll to bottom"}</button>
         `}
         <div class="chat-input-row">
           <input

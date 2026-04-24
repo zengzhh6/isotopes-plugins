@@ -1,0 +1,7 @@
+{
+  "id": "browser",
+  "name": "Browser",
+  "version": "0.1.0",
+  "description": "Browser automation tool for web interaction and e2e testing via Playwright",
+  "entry": "index.js"
+}
